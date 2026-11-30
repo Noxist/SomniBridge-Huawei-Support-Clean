@@ -1,0 +1,100 @@
+# Merge only this script into scripts.yaml. Keep the existing timer.
+huawei_night_test:
+  alias: Huawei Night Test
+  description: SomniBridge lossless fragmented recording
+  mode: queued
+  max: 20
+  fields:
+    packet:
+      name: Test packet
+      required: true
+      selector:
+        object: {}
+  sequence:
+    - variables:
+        p: "{{ packet | default({}) }}"
+        active: >-
+          {{ is_state('timer.huawei_night_test', 'active')
+             and p.get('run_id') is string and p.get('run_id') | regex_match('^[A-Za-z0-9_-]{1,80}$')
+             and p.get('seq') is integer and 0 < p.get('seq') <= 9007199254740991
+             and (p.get('cycle') is none or (p.get('cycle') is integer and 0 <= p.get('cycle') <= 9007199254740991)) }}
+        attempt_id: "{{ now().isoformat(timespec='microseconds') }}"
+        server_ms: "{{ (as_timestamp(now()) * 1000) | int }}"
+    - variables:
+        reply:
+          accepted: "{{ active }}"
+          run_id: "{{ p.get('run_id', '') }}"
+          seq: "{{ p.get('seq', -1) }}"
+          server_time_ms: "{{ server_ms }}"
+          ack_code: "{{ p.get('run_id', '') }}-{{ p.get('seq', -1) }}-{{ server_ms }}"
+          next_interval_ms: 30000
+    - if:
+        - condition: template
+          value_template: "{{ active }}"
+      then:
+        - variables:
+            raw_json: "{{ 'J' ~ ({'request': p, 'response': reply} | to_json(ensure_ascii=true)) }}"
+            fragment_size: 10000
+        - variables:
+            total_chars: "{{ (raw_json | length) - 1 }}"
+            fragment_count: "{{ (((raw_json | length) - 1 + fragment_size - 1) // fragment_size) | int }}"
+        - repeat:
+            count: "{{ fragment_count }}"
+            sequence:
+              - event: huawei_night_test_fragment
+                event_data:
+                  run_id: "{{ p.get('run_id') }}"
+                  seq: "{{ p.get('seq') }}"
+                  cycle: "{{ p.get('cycle') }}"
+                  fragment_index: "{{ repeat.index - 1 }}"
+                  fragment_count: "{{ fragment_count }}"
+                  fragment_size: "{{ fragment_size }}"
+                  attempt_id: "{{ attempt_id }}"
+                  total_chars: "{{ total_chars }}"
+                  fragment: "{{ 'J' ~ raw_json[(1 + (repeat.index - 1) * fragment_size):(1 + repeat.index * fragment_size)] ~ 'X' }}"
+        - event: somnibridge_packet_received
+          event_data:
+            run_id: "{{ p.get('run_id') }}"
+            cycle: "{{ p.get('cycle') }}"
+            battery_percent: "{{ p.get('battery_percent') }}"
+            measured_ms: >-
+              {% set w = p.get('sensors', {}) %}
+              {% set result = namespace(latest=0) %}
+              {% if w is mapping and w.get('streams') is sequence %}
+                {% for stream in w.streams if stream is mapping and stream.get('samples') %}
+                  {% set origin = stream.get('origin_boot_ns') | int(0) %}
+                  {% set offset = stream.samples[-1][0] | int(0) %}
+                  {% set ms = (w.get('window_start_ms', 0) | int(0))
+                     + ((origin + offset) // 1000000) - (w.get('window_start_boot_ms', 0) | int(0)) %}
+                  {% if origin > 0 and ms > result.latest %}
+                    {% set result.latest = ms %}
+                  {% endif %}
+                {% endfor %}
+              {% endif %}
+              {{ result.latest }}
+            deadline_ms: "{{ p.get('session_deadline_ms', 0) }}"
+            completion: >-
+              {{ p.get('completion', '') if (p.get('chunk_index', 0) | int(0)) + 1
+                 == (p.get('chunk_count', 1) | int(1)) else '' }}
+        - action: logbook.log
+          continue_on_error: true
+          data:
+            name: SomniBridge
+            entity_id: timer.huawei_night_test
+            message: >-
+              {{ {
+                'run_id': p.get('run_id'),
+                'seq': p.get('seq'),
+                'cycle': p.get('cycle'),
+                'battery': p.get('battery_percent'),
+                'network': p.get('network'),
+                'profile': p.get('profile'),
+                'lifecycle': p.get('lifecycle_state'),
+                'previous_ack_valid': p.get('previous_ack_valid'),
+                'previous_rtt_ms': p.get('previous_rtt_ms'),
+                'dropped_samples': p.get('dropped_samples'),
+                'fragments': fragment_count,
+                'recording_chars': total_chars
+              } | to_json }}
+    - stop: Return acknowledgement to SomniBridge
+      response_variable: reply

@@ -1,0 +1,35 @@
+# Optional server-side heartbeat and compact Activity entry.
+- id: somnibridge_server_heartbeat
+  alias: SomniBridge server heartbeat
+  triggers:
+    - trigger: time_pattern
+      minutes: "/5"
+  conditions:
+    - condition: state
+      entity_id: timer.huawei_night_test
+      state: active
+  actions:
+    - event: huawei_night_test_heartbeat
+      event_data:
+        server_time_ms: "{{ (as_timestamp(now()) * 1000) | int }}"
+  mode: single
+
+- id: somnibridge_activity_summary
+  alias: SomniBridge Activity summary
+  triggers:
+    - trigger: event
+      event_type: huawei_night_test_packet
+  conditions:
+    - condition: template
+      value_template: "{{ trigger.event.data.packet.get('chunk_index', 0) == 0 }}"
+  actions:
+    - action: logbook.log
+      data:
+        name: SomniBridge
+        entity_id: timer.huawei_night_test
+        message: >-
+          Run {{ trigger.event.data.packet.run_id }},
+          cycle {{ trigger.event.data.packet.get('cycle', '?') }},
+          battery {{ trigger.event.data.packet.get('battery_percent', '?') }}%,
+          {{ trigger.event.data.packet.get('buffered_chunks', '?') }} buffered chunks.
+  mode: queued

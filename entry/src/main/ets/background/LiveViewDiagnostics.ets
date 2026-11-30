@@ -1,0 +1,32 @@
+export class LiveViewDiagnostics {
+  backgroundKit: string = 'unchecked';
+  notificationKit: string = 'unchecked';
+  permission: string = 'unchecked';
+  template: string = 'unchecked';
+  mode: string = 'unchecked';
+  variant: string = 'single';
+  task: string = 'not_started';
+  registration: string = 'unchecked';
+  registeredTasks: string = '';
+  taskId: number = -1;
+  returnedNotificationId: number = -1;
+  notificationId: number = -1;
+  slotType: number = -1;
+  contentType: number = -1;
+  liveView: string = 'not_initialized';
+  initialPublication: string = 'not_attempted';
+  successfulPublications: number = 0;
+  initialSuccessMs: number = 0;
+  lastSuccessMs: number = 0;
+  lastProgress: number = 0;
+  publicationError: string = '';
+  capabilityError: string = '';
+  taskError: string = '';
+  registrationError: string = '';
+  cancellation: number | null = null;
+  statusNotification: string = 'not_started';
+  statusNotificationLastMs: number = 0;
+  statusNotificationError: string = '';
+  interruption: string = '';
+  previousInterruptedTask: string = '';
+}

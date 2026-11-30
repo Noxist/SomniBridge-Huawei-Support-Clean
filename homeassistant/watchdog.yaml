@@ -1,0 +1,63 @@
+# Optional HA package. It exposes state only, with no alarm or notification actions.
+template:
+  - triggers:
+      - trigger: event
+        event_type: somnibridge_packet_received
+    sensor:
+      - name: SomniBridge last packet
+        unique_id: somnibridge_last_packet
+        state: "{{ (as_timestamp(now()) * 1000) | int }}"
+        attributes:
+          run_id: "{{ trigger.event.data.run_id }}"
+          cycle: "{{ trigger.event.data.cycle }}"
+          battery_percent: "{{ trigger.event.data.battery_percent }}"
+          fresh_ms: >-
+            {% set incoming = trigger.event.data.measured_ms | int(0) %}
+            {% set previous = this.attributes.get('fresh_ms', 0) | int(0)
+                if this.attributes.get('run_id') == trigger.event.data.run_id else 0 %}
+            {% set now_ms = (as_timestamp(now()) * 1000) | int %}
+            {{ [previous, incoming if 0 < incoming <= now_ms + 5000 else 0] | max }}
+          deadline_ms: "{{ trigger.event.data.deadline_ms | int(0) }}"
+          completion: >-
+            {{ trigger.event.data.completion or (this.attributes.get('completion', '')
+                if this.attributes.get('run_id') == trigger.event.data.run_id else '') }}
+
+  - triggers:
+      - trigger: state
+        entity_id:
+          - sensor.somnibridge_last_packet
+          - timer.huawei_night_test
+      - trigger: time_pattern
+        seconds: "/15"
+    variables:
+      healthy_seconds: 45
+      delayed_seconds: 90
+      degraded_seconds: 180
+    sensor:
+      - name: SomniBridge watchdog
+        unique_id: somnibridge_watchdog
+        state: >-
+          {% set timer = states.timer.huawei_night_test %}
+          {% set now_ms = (as_timestamp(now()) * 1000) | int %}
+          {% set armed_ms = (as_timestamp(timer.last_changed, 0) * 1000) | int if timer else 0 %}
+          {% set receipt = states('sensor.somnibridge_last_packet') | int(0) %}
+          {% set fresh = state_attr('sensor.somnibridge_last_packet', 'fresh_ms') | int(0) %}
+          {% set deadline = state_attr('sensor.somnibridge_last_packet', 'deadline_ms') | int(0) %}
+          {% set done = state_attr('sensor.somnibridge_last_packet', 'completion') %}
+          {% set current = receipt >= armed_ms and fresh >= armed_ms %}
+          {% set age = (now_ms - ([fresh, receipt] | min)) / 1000 if current else (now_ms - armed_ms) / 1000 %}
+          {% if not is_state('timer.huawei_night_test', 'active') %}idle
+          {% elif current and (done or (deadline > 0 and now_ms >= deadline)) %}complete
+          {% elif not current and age <= degraded_seconds %}waiting
+          {% elif age <= healthy_seconds %}healthy
+          {% elif age <= delayed_seconds %}delayed
+          {% elif age <= degraded_seconds %}degraded
+          {% else %}interrupted
+          {% endif %}
+        attributes:
+          run_id: "{{ state_attr('sensor.somnibridge_last_packet', 'run_id') }}"
+          last_receipt_ms: "{{ states('sensor.somnibridge_last_packet') | int(0) }}"
+          last_measurement_ms: "{{ state_attr('sensor.somnibridge_last_packet', 'fresh_ms') | int(0) }}"
+          deadline_ms: "{{ state_attr('sensor.somnibridge_last_packet', 'deadline_ms') | int(0) }}"
+          battery_percent: "{{ state_attr('sensor.somnibridge_last_packet', 'battery_percent') }}"
+          completion: "{{ state_attr('sensor.somnibridge_last_packet', 'completion') }}"
