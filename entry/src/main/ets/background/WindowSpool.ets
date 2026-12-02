@@ -4,7 +4,6 @@ import { LiveViewDiagnostics } from './LiveViewDiagnostics';
 import { utf8Bytes } from '../common/DiagnosticPacket';
 
 const FREE_RESERVE = 64 * 1024 * 1024;
-const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 export const DEFAULT_SPOOL_BYTES = 2 * 1024 * 1024 * 1024;
 const MAX_WINDOW_BYTES = 8 * 1024 * 1024;
 
@@ -27,6 +26,12 @@ export class SessionRecord {
   lastBoot: number = 0;
   profile: string = 'MAX';
   interval: number = 0;
+  adaptiveInterval?: number;
+  adaptiveFloorHz?: number;
+  adaptiveCeilingHz?: number;
+  uploadMs?: number;
+  durationMs?: number;
+  disabledSensors?: string[];
   reason: string = '';
   cycle: number = 0;
   sequence: number = 0;
@@ -61,18 +66,12 @@ export class WindowSpool {
     if (!this.exists(this.root)) {
       fileIo.mkdirSync(this.root, true);
     }
-    const cutoff = Date.now() - RETENTION_MS;
     for (const name of fileIo.listFileSync(this.root)) {
       if (name.endsWith('.tmp')) {
         fileIo.unlinkSync(this.path(name));
         this.interruptedWrites++;
       } else if (name.endsWith('.ready') || name.endsWith('.accepted')) {
-        const stat = fileIo.statSync(this.path(name));
-        if (name.endsWith('.accepted') && Number(name.split('_')[4]?.split('.')[0]) < cutoff) {
-          fileIo.unlinkSync(this.path(name));
-        } else {
-          this.bytes += stat.size;
-        }
+        this.bytes += fileIo.statSync(this.path(name)).size;
       }
     }
   }
@@ -93,13 +92,14 @@ export class WindowSpool {
     return this.root + '/' + name;
   }
 
-  private write(name: string, body: string): void {
+  private write(name: string, body: string, bodyBytes: number = utf8Bytes(body)): void {
     const temp = this.path(name + '.tmp');
     const mode = fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC;
     const file = fileIo.openSync(temp, mode);
     try {
-      const text = checksum(body) + '\n' + body;
-      if (fileIo.writeSync(file.fd, text) !== utf8Bytes(text)) {
+      const header = checksum(body) + '\n';
+      const text = header + body;
+      if (fileIo.writeSync(file.fd, text) !== header.length + bodyBytes) {
         throw new Error('Short spool write');
       }
       fileIo.fsyncSync(file.fd);
@@ -148,6 +148,21 @@ export class WindowSpool {
     this.write('journal', JSON.stringify(entries));
   }
 
+  savePerformance(value: string): void {
+    this.write('performance', value);
+  }
+
+  saveSystemDiagnostics(value: string): void {
+    if (utf8Bytes(value) > 4 * 1024 * 1024) {
+      throw new Error('Diagnostic store at capacity');
+    }
+    this.write('system-diagnostics', value);
+  }
+
+  loadSystemDiagnostics(): string {
+    return this.exists(this.path('system-diagnostics')) ? this.read('system-diagnostics') : '[]';
+  }
+
   loadJournal(): string[] {
     return this.exists(this.path('journal')) ? JSON.parse(this.read('journal')) as string[] : [];
   }
@@ -180,12 +195,13 @@ export class WindowSpool {
     ref.name = runId + '_' + ref.cycle + '_' + ref.lastSeq + '_' + ref.count + '.ready';
     const body = JSON.stringify(items);
     // Include the integrity header in the conservative size estimate.
-    const bytes = utf8Bytes(body) + 9;
+    const bodyBytes = utf8Bytes(body);
+    const bytes = bodyBytes + 9;
     if (bytes > MAX_WINDOW_BYTES || this.bytes + bytes > this.budget ||
       statfs.getFreeSizeSync(this.root) < FREE_RESERVE + bytes) {
       throw new Error('Spool capacity or free-space reserve reached');
     }
-    this.write(ref.name, body);
+    this.write(ref.name, body, bodyBytes);
     ref.bytes = fileIo.statSync(this.path(ref.name)).size;
     this.bytes += ref.bytes;
     return ref;

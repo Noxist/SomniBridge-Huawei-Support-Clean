@@ -7,6 +7,8 @@ const DOMAIN = 0x0000;
 
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    ContinuousSync.get().startDiagnostics(this.context, launchParam.lastExitReason ?? null,
+      launchParam.lastExitMessage ?? '');
     try {
       this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
     } catch (err) {
@@ -38,9 +40,14 @@ export default class EntryAbility extends UIAbility {
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onWindowStageDestroy');
   }
 
+  private probedForeground: boolean = false;
+
   onForeground(): void {
     ContinuousSync.get().lifecycle('foreground');
-    ContinuousSync.get().restore(this.context);
+    if (!this.probedForeground) {
+      this.probedForeground = true;
+      ContinuousSync.get().diagnoseLiveView(this.context, false);
+    }
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onForeground');
   }
 

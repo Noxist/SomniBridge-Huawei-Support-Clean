@@ -26,9 +26,9 @@ export async function bindStandalone(): Promise<LinkKind> {
   }
 }
 
-export async function postBoundPacket(body: string): Promise<RequestResult> {
+export async function postBoundPacket(body: string, bodyBytes: number = utf8Bytes(body)): Promise<RequestResult> {
   const result = new RequestResult();
-  if (utf8Bytes(body) > MAX_PACKET_BYTES) {
+  if (bodyBytes > MAX_PACKET_BYTES) {
     result.error = 'Packet exceeds byte limit';
     return result;
   }

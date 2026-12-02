@@ -122,6 +122,9 @@ out/
 /diagnostic-exports/
 /local-signing/
 !/homeassistant/*.py
+!/tools/test-summary-qr.py
 
 *.csv
 *.csv.gz
+
+!/SUPPORT_SOURCE_MANIFEST.csv

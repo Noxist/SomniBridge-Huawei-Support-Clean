@@ -1,3 +1,7 @@
+import { summaryPayload } from '../diagnostics/SummaryQr';
+import { PerformanceDiagnostics, PerformanceSnapshot } from '../diagnostics/PerformanceDiagnostics';
+import { SystemDiagnostics } from '../diagnostics/SystemDiagnostics';
+import { ADAPTIVE_PROFILE, RESEARCH_PROFILE, profileInterval, retryDelay } from '../common/SamplingProfile';
 import { LiveViewDiagnostics } from './LiveViewDiagnostics';
 import { common, wantAgent, WantAgent } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -14,8 +18,13 @@ import { describeNet, findStandaloneNet } from '../network/NetworkMonitor';
 
 const STATUS_NOTIFICATION_ID = 1002;
 const DURATION_MS = 14 * 60 * 60 * 1000;
-const RETRY_MS = 10000;
+const TICK_MS = 3000;
+const ADAPT_COOLDOWN_MS = 180000;
+const UPLOAD_BURST_MS = 10000;
+const SENSOR_FIELD = ',"sensors":';
 const FINAL_TIMEOUT_MS = 60000;
+const STATUS_INTERVAL_MS = 60000;
+const REGISTRY_INTERVAL_MS = 120000;
 const TEST_PAYLOAD = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_'.repeat(16);
 
 function bootMs(): number {
@@ -31,7 +40,7 @@ class Transition {
 }
 
 class PacketMetadata {
-  app_version: string = '1.1.2';
+  app_version: string = '1.3.0';
   schema_version: number = 1;
   run_id: string = '';
   seq: number = 0;
@@ -65,6 +74,12 @@ class PacketMetadata {
   dropped_samples: number = 0;
   dropped_windows: number = 0;
   previous_window_upload_ms: number | null = null;
+  previous_window_split_ms: number = 0;
+  previous_window_spool_ms: number = 0;
+  previous_window_close_ms: number = 0;
+  max_tick_gap_ms: number = 0;
+  total_network_requests: number = 0;
+  adaptive_interval_ns: number = 0;
   completion: string = '';
   sensor_discovery_error: string = '';
   discovered_sensors: string[] = [];
@@ -75,6 +90,9 @@ class PacketMetadata {
   spool_bytes: number = 0;
   session_deadline_ms: number = 0;
   current_measurement_ms: number = 0;
+  performance: PerformanceSnapshot | null = null;
+  system_event_count: number = 0;
+  system_event_category: string = '';
   test_payload: string = TEST_PAYLOAD;
 }
 
@@ -85,7 +103,7 @@ export class ContinuousSync {
   }
 
   state: string = 'Stopped';
-  profile: string = 'MAX';
+  profile: string = RESEARCH_PROFILE;
   sent: number = 0;
   acknowledged: number = 0;
   accepted: number = 0;
@@ -110,6 +128,7 @@ export class ContinuousSync {
   private lastAck: Ack | null = null;
   private previousSeq: number | null = null;
   private queue: PendingChunk[] = [];
+  private queuedSensorBytes: number | undefined = undefined;
   private windows: WindowRef[] = [];
   private spool: WindowSpool | undefined = undefined;
   private session: SessionRecord = new SessionRecord();
@@ -125,6 +144,20 @@ export class ContinuousSync {
   private liveViewBoot: number = 0;
   private transferredBytes: number = 0;
   private lastTick: number = 0;
+  private maxTickGap: number = 0;
+  private splitMs: number = 0;
+  private spoolMs: number = 0;
+  private closeMs: number = 0;
+  adaptiveFloorHz: number = 5;
+  adaptiveCeilingHz: number = 25;
+  private adaptiveInterval: number = 80000000;
+  private strainedWindows: number = 0;
+  private lastAdaptBoot: number = 0;
+  private windowTickDelay: number = 0;
+  private retryStreak: number = 0;
+  private lastRegistryBoot: number = 0;
+  private registryMissing: number = 0;
+  private registryProbe: Promise<void> | undefined = undefined;
   private lastMeasurement: number = 0;
   private lastWifi: boolean | undefined = undefined;
   private capture: SensorCapture = new SensorCapture();
@@ -138,6 +171,8 @@ export class ContinuousSync {
   private startWindowUtc: number = 0;
   private finishBy: number = 0;
   private nextTry: number = 0;
+  private nextBatch: number = 0;
+  private performance: PerformanceDiagnostics = new PerformanceDiagnostics();
   private cycle: number = 0;
   private sequence: number = 0;
   private runId: string = '';
@@ -157,7 +192,7 @@ export class ContinuousSync {
   };
 
   get remainingMs(): number {
-    return this.state === 'Running' ? Math.max(0, DURATION_MS - (bootMs() - this.startBoot)) : 0;
+    return this.state === 'Running' ? Math.max(0, (this.session.durationMs ?? DURATION_MS) - (bootMs() - this.startBoot)) : 0;
   }
 
   get wifi(): boolean {
@@ -217,17 +252,22 @@ export class ContinuousSync {
   }
 
   get storageSummary(): string {
-    return 'On watch: ' + Math.ceil((this.spool?.bytes ?? 0) / 1048576) + ' MiB' +
+    return 'Pending windows: ' + this.windows.length + '\n' + 'On watch: ' + Math.ceil((this.spool?.bytes ?? 0) / 1048576) + ' MiB' +
       '\nBackground: ' + this.background + '\nStop reason: ' + (this.session.reason || '—') + '\n' + this.journal.slice(-3).join('\n');
   }
 
-  private note(message: string): void {
+  private note(message: string, persist: boolean = true): void {
     const entry = new Date().toISOString() + ' ' + message.slice(0, 1200);
-    hilog.info(0x0000, 'SomniBridge', '%{public}s', entry);
+    if (persist) {
+      hilog.info(0x0000, 'SomniBridge', '%{public}s', entry);
+    }
     if (this.journal.length >= 64) {
       this.journal.shift();
     }
     this.journal.push(entry);
+    if (!persist) {
+      return;
+    }
     try {
       this.spool?.saveJournal(this.journal);
     } catch (e) {
@@ -242,7 +282,23 @@ export class ContinuousSync {
     this.session.sequence = this.sequence;
     this.session.dropped = this.dropped;
     this.session.droppedWindows = this.droppedWindows;
+    if (this.profile === ADAPTIVE_PROFILE) {
+      this.session.adaptiveInterval = this.adaptiveInterval;
+      this.session.adaptiveFloorHz = this.adaptiveFloorHz;
+      this.session.adaptiveCeilingHz = this.adaptiveCeilingHz;
+    }
     this.spool?.saveSession(this.session);
+  }
+
+  startDiagnostics(ctx: common.UIAbilityContext, reason: number | null, message: string): void {
+    try {
+      this.openSpool(ctx);
+      if (this.spool) {
+        SystemDiagnostics.get().start(this.spool, reason, message);
+      }
+    } catch (e) {
+      this.error = 'Early diagnostics unavailable: ' + (e as Error).message;
+    }
   }
 
   private openSpool(ctx: common.UIAbilityContext): void {
@@ -271,6 +327,7 @@ export class ContinuousSync {
 
   private loadPending(): void {
     this.queue = [];
+    this.queuedSensorBytes = undefined;
     this.windows = this.session.runId ? this.spool?.list(this.session.runId, false) ?? [] : [];
     this.buffered = this.windows.reduce((bytes: number, ref: WindowRef) => bytes + ref.bytes, 0);
   }
@@ -281,9 +338,13 @@ export class ContinuousSync {
       if (this.state === 'Stopped' && !this.busy && this.session.runId &&
         this.session.reason !== 'server_stop' && this.session.reason !== 'background_cancelled' &&
         this.session.reason !== 'spool_integrity' && this.session.reason !== 'foreground_only_interrupted' &&
+        this.session.reason !== 'background_registration_lost' &&
         (!this.session.reason || this.windows.length > 0)) {
         await this.start(ctx, this.session.profile, this.session.interval, true);
       } else if (this.state === 'Stopped' && !this.statusRemoval) {
+        this.error = this.session.runId ?
+          'Previous run is not eligible for resume; check diagnostics and saved data.' : 'No previous session.';
+
         this.statusRemoval = this.removeStatusNotification();
         await this.statusRemoval;
       }
@@ -293,8 +354,11 @@ export class ContinuousSync {
   }
 
   async start(ctx: common.UIAbilityContext, profile: string, interval: number,
-    recovering: boolean = false, replayOnly: boolean = false, variant: string = 'single'): Promise<void> {
+    recovering: boolean = false, replayOnly: boolean = false, variant: string = 'single',
+    uploadMs: number = 30000, durationMs: number = DURATION_MS, disabled: string[] = []): Promise<void> {
     if (this.state !== 'Stopped' || this.busy || this.diagnosing) {
+      this.error = 'Start unavailable: ' + (this.diagnosing ? 'task check in progress' :
+        this.busy ? 'upload in progress' : this.state);
       return;
     }
     if (!HOME_ASSISTANT_TOKEN) {
@@ -308,8 +372,21 @@ export class ContinuousSync {
     this.capture = new SensorCapture();
     this.lastWindow = new CollectionWindow();
     this.nextTry = 0;
+    this.nextBatch = 0;
     this.liveViewBoot = 0;
     this.lastStatusBoot = -1;
+    this.maxTickGap = 0;
+    this.splitMs = 0;
+    this.spoolMs = 0;
+    this.closeMs = 0;
+    this.adaptiveInterval = Math.max(profileInterval(this.adaptiveCeilingHz + ' Hz'),
+      Math.min(profileInterval(ADAPTIVE_PROFILE), profileInterval(this.adaptiveFloorHz + ' Hz')));
+    this.strainedWindows = 0;
+    this.lastAdaptBoot = bootMs();
+    this.windowTickDelay = 0;
+    this.retryStreak = 0;
+    this.registryMissing = 0;
+    this.lastRegistryBoot = bootMs();
 
     this.transferredBytes = 0;
     this.lastMeasurement = 0;
@@ -334,7 +411,10 @@ export class ContinuousSync {
         this.session.runId = utc.toString(36) + '-' + Math.floor(Math.random() * 1e14).toString(36);
         this.session.startUtc = utc;
         this.session.startBoot = now;
-        this.session.deadlineUtc = utc + DURATION_MS;
+        this.session.uploadMs = uploadMs;
+        this.session.durationMs = durationMs;
+        this.session.disabledSensors = disabled.slice();
+        this.session.deadlineUtc = utc + durationMs;
         this.session.profile = profile;
         this.session.interval = interval;
         this.sent = 0;
@@ -347,6 +427,13 @@ export class ContinuousSync {
       }
       this.runId = this.session.runId;
       this.profile = this.session.profile;
+      if (recovering && this.profile === ADAPTIVE_PROFILE) {
+        this.adaptiveFloorHz = this.session.adaptiveFloorHz ?? 5;
+        this.adaptiveCeilingHz = this.session.adaptiveCeilingHz ?? 25;
+        this.adaptiveInterval = Math.max(profileInterval(this.adaptiveCeilingHz + ' Hz'),
+          Math.min(this.session.adaptiveInterval ?? profileInterval(ADAPTIVE_PROFILE),
+            profileInterval(this.adaptiveFloorHz + ' Hz')));
+      }
       this.startBoot = this.session.startBoot;
       this.cycle = this.session.cycle;
       this.sequence = this.session.sequence;
@@ -372,7 +459,7 @@ export class ContinuousSync {
         this.note(this.live.interruption);
         if (bootGap < 0 || Math.abs(wallGap - bootGap) > 120000) {
           this.session.reason = 'reboot_or_clock_change';
-        } else if (now - this.startBoot >= DURATION_MS || utc >= this.session.deadlineUtc) {
+        } else if (now - this.startBoot >= (this.session.durationMs ?? DURATION_MS) || utc >= this.session.deadlineUtc) {
           this.session.reason = 'duration_elapsed';
         }
       }
@@ -400,7 +487,8 @@ export class ContinuousSync {
         await this.publishProgress(true);
       }
       if (!this.abortStart && !this.session.reason) {
-        await this.capture.start(ctx, this.session.interval);
+        await this.capture.start(ctx, this.profile === ADAPTIVE_PROFILE ? this.adaptiveInterval : this.session.interval, this.profile,
+          this.session.disabledSensors ?? []);
         this.note('Subscriptions: ' + this.capture.streams.map((item) =>
           item.info.name + '=' + item.info.permission + '/' + item.info.subscribed + '/' + item.info.error).join(', '));
       }
@@ -412,9 +500,10 @@ export class ContinuousSync {
       this.startWindowBoot = bootMs();
       this.startWindowUtc = Date.now();
       this.lastTick = this.startWindowBoot;
+      this.nextBatch = this.startWindowBoot + (recovering ? 0 : this.session.uploadMs ?? 30000);
       this.state = this.session.reason ? 'Finishing' : 'Running';
       this.finishBy = this.startWindowBoot + FINAL_TIMEOUT_MS;
-      this.timer = setInterval(() => this.tick(), 1000);
+      this.timer = setInterval(() => this.tick(), TICK_MS);
       this.tick();
     } catch (e) {
       this.error = 'Start error: ' + this.describeError(e as BusinessError);
@@ -522,7 +611,7 @@ export class ContinuousSync {
     return request;
   }
 
-  async diagnoseLiveView(ctx: common.UIAbilityContext): Promise<void> {
+  async diagnoseLiveView(ctx: common.UIAbilityContext, prompt: boolean = true): Promise<void> {
     if (this.diagnosing || this.lifecycleState !== 'foreground' ||
       (this.state !== 'Stopped' && this.state !== 'Running')) {
       return;
@@ -530,7 +619,7 @@ export class ContinuousSync {
     this.diagnosing = true;
     try {
       this.openSpool(ctx);
-      await this.checkCapabilities(ctx, this.state === 'Stopped');
+      await this.checkCapabilities(ctx, prompt && this.state === 'Stopped');
       if (this.background === 'active') {
         await this.checkRegistration(ctx);
       } else if (this.live.backgroundKit === 'available') {
@@ -795,12 +884,14 @@ export class ContinuousSync {
 
   private tick(): void {
     const now = bootMs();
-    if (now - this.lastTick > 5000) {
+    this.windowTickDelay = Math.max(this.windowTickDelay, now - this.lastTick - TICK_MS);
+    if (now - this.lastTick > TICK_MS + 5000) {
       this.note('Timer gap ' + (now - this.lastTick) + ' ms');
     }
+    this.maxTickGap = Math.max(this.maxTickGap, now - this.lastTick);
     this.lastTick = now;
     if (this.state === 'Running') {
-      if (now - this.startBoot >= DURATION_MS) {
+      if (now - this.startBoot >= (this.session.durationMs ?? DURATION_MS)) {
         this.finish('duration_elapsed');
       } else if (now - this.startWindowBoot >= CONTINUOUS_INTERVAL_MS) {
         if (!this.closeWindow(now, '')) {
@@ -812,19 +903,81 @@ export class ContinuousSync {
       return;
     }
     if (this.state === 'Running' && !this.statusUpdate &&
-      (this.lastStatusBoot < 0 || now - this.lastStatusBoot >= CONTINUOUS_INTERVAL_MS)) {
+      (this.lastStatusBoot < 0 || now - this.lastStatusBoot >= STATUS_INTERVAL_MS)) {
       this.lastStatusBoot = now;
       this.statusUpdate = this.publishStatusNotification(now).finally(() => {
         this.statusUpdate = undefined;
       });
     }
+    if (this.state === 'Running' && this.background === 'active' && !this.registryProbe &&
+      now - this.lastRegistryBoot >= REGISTRY_INTERVAL_MS) {
+      this.lastRegistryBoot = now;
+      this.registryProbe = this.probeRegistry().finally(() => {
+        this.registryProbe = undefined;
+      });
+    }
+    if (this.state === 'Running' && this.spool) this.performance.tick(now, this.spool, this.runId);
     if (!this.busy && this.windows.length > 0 && now >= this.nextTry &&
+      (this.state === 'Finishing' || now >= this.nextBatch) &&
       (this.state === 'Running' || this.state === 'Finishing')) {
       this.drain();
     }
   }
 
+  private async probeRegistry(): Promise<void> {
+    const run = this.runId;
+    if (!this.ctx) {
+      return;
+    }
+    await this.checkRegistration(this.ctx);
+    if (run !== this.runId || this.state !== 'Running' || this.background !== 'active') {
+      return;
+    }
+    // Query errors and ambiguous identities are not evidence of cancellation.
+    if (this.live.registration === 'missing') {
+      this.registryMissing++;
+      this.note('Background registry missing: ' + this.registryMissing);
+      if (this.registryMissing >= 2) {
+        this.finish('background_registration_lost');
+      }
+    } else {
+      this.registryMissing = 0;
+    }
+  }
+
+  private adaptSampling(): void {
+    if (this.profile !== ADAPTIVE_PROFILE || this.state !== 'Running') {
+      return;
+    }
+    const delayed = this.windowTickDelay > 1000;
+    this.windowTickDelay = 0;
+    const expensiveWindow = this.closeMs > 250 && this.splitMs > 100;
+    // Queue growth alone can be caused by Wi-Fi or the receiver.
+    const processingPressure = expensiveWindow || (delayed && this.splitMs > 100 &&
+      this.windows.length > 2 && this.retryStreak === 0);
+    this.strainedWindows = processingPressure ? this.strainedWindows + 1 : 0;
+    const now = bootMs();
+    if (this.strainedWindows < 3 || now - this.lastAdaptBoot < ADAPT_COOLDOWN_MS) {
+      return;
+    }
+    const next = Math.min(profileInterval(this.adaptiveFloorHz + ' Hz'), this.adaptiveInterval * 2);
+    if (next > this.adaptiveInterval) {
+      const changed = this.capture.changeMotionPeriod(next);
+      this.note('Adaptive ' + this.adaptiveInterval + ' -> ' + next + ' ns; subscriptions ' + changed +
+        '; reason: ' + (expensiveWindow ? 'sustained window processing' : 'tick delay and processing backlog'));
+      this.adaptiveInterval = next;
+      this.lastAdaptBoot = now;
+    }
+    this.strainedWindows = 0;
+  }
+
+  private deferUpload(): void {
+    this.retryStreak++;
+    this.nextTry = bootMs() + retryDelay(this.retryStreak);
+  }
+
   private closeWindow(now: number, completion: string): boolean {
+    const closeStart = bootMs();
     const window = new CollectionWindow();
     window.window_start_ms = this.startWindowUtc;
     window.window_end_ms = Date.now();
@@ -847,6 +1000,7 @@ export class ContinuousSync {
     this.cycle = nextCycle;
     const entries: PendingChunk[] = [];
     let samples = 0;
+    const splitStart = bootMs();
     for (const part of splitWindow(window)) {
       const pending = new PendingChunk();
       pending.cycle = this.cycle;
@@ -859,6 +1013,8 @@ export class ContinuousSync {
       samples += pending.samples;
       entries.push(pending);
     }
+    this.splitMs = bootMs() - splitStart;
+    const spoolStart = bootMs();
     try {
       const ref = this.spool?.put(this.runId, entries);
       if (!ref) {
@@ -874,6 +1030,7 @@ export class ContinuousSync {
       this.note(this.error + '; unsaved samples ' + samples);
       return false;
     }
+    this.spoolMs = bootMs() - spoolStart;
     for (const stream of window.streams) {
       if (stream.sample_count > 0 && stream.last_sample_age_ms !== null) {
         this.lastMeasurement = Math.max(this.lastMeasurement,
@@ -884,7 +1041,7 @@ export class ContinuousSync {
       stream.sample_count === 0).map((stream) => stream.name);
     this.note('Window ' + this.cycle + ', samples ' + samples + ', pending bytes ' + this.buffered +
       ', latest measurement ' + this.lastMeasurement + ', skipped cycles ' + this.skipped +
-      ', battery ' + this.battery + (silent.length ? ', silent: ' + silent.join(', ') : ''));
+      ', battery ' + this.battery + (silent.length ? ', silent: ' + silent.join(', ') : ''), false);
     try {
       this.checkpoint();
     } catch (e) {
@@ -892,10 +1049,38 @@ export class ContinuousSync {
       this.note(this.error);
       return false;
     }
+    // Only metadata is needed by the UI after the window is committed.
+    for (const stream of window.streams) {
+      stream.samples = [];
+    }
+    this.closeMs = bootMs() - closeStart;
+    if (this.cycle % 10 === 0) {
+      this.note('Performance: split ' + this.splitMs + ' ms; spool ' + this.spoolMs +
+        ' ms; close ' + this.closeMs + ' ms; max tick gap ' + this.maxTickGap + ' ms');
+    }
+    if (!completion) {
+      this.adaptSampling();
+    }
     return true;
   }
 
-  private makeBody(item: PendingChunk): string {
+  get recordingSummary(): string {
+    return 'Windows: ' + this.cycle + ' · pending: ' + this.windows.length +
+      '\nLast ACK: ' + (this.lastSuccess ? new Date(this.lastSuccess).toLocaleTimeString() : '—') +
+      '\nCPU ratio: ' + (this.performance.value.cpu_ratio?.toFixed(3) ?? 'unavailable');
+  }
+
+  diagnosticQr(): string {
+    return summaryPayload(this.session.runId, this.session.cycle, this.session.sequence, SystemDiagnostics.get().exitType);
+  }
+
+  get performanceSummary(): string {
+    const v = this.performance.value;
+    return v.status + '\nCPU count: ' + v.cpu_count + '\nCPU mean: ' + (v.cpu_mean ?? 'unavailable') +
+      '\nPSS KiB: ' + (v.pss_kb ?? 'unavailable') + '\nSample elapsed: ' + v.elapsed_ms + ' ms';
+  }
+
+  private makePrefix(item: PendingChunk): string {
     const metadata = new PacketMetadata();
     metadata.run_id = this.runId;
     metadata.seq = item.seq;
@@ -935,15 +1120,27 @@ export class ContinuousSync {
     metadata.dropped_samples = this.dropped;
     metadata.dropped_windows = this.droppedWindows;
     metadata.previous_window_upload_ms = this.windowUploadMs;
+    metadata.previous_window_split_ms = this.splitMs;
+    metadata.previous_window_spool_ms = this.spoolMs;
+    metadata.previous_window_close_ms = this.closeMs;
+    metadata.max_tick_gap_ms = this.maxTickGap;
+    metadata.total_network_requests = this.sent;
+    metadata.adaptive_interval_ns = this.profile === 'Adaptive' ? this.adaptiveInterval : 0;
+    if (item.index === 0) {
+      metadata.performance = this.performance.value.run_id === this.runId ? this.performance.value : null;
+      metadata.system_event_count = SystemDiagnostics.get().eventCount;
+      metadata.system_event_category = SystemDiagnostics.get().latestCategory;
+    }
     metadata.completion = item.completed;
     metadata.sensor_discovery_error = this.capture.discoveryError;
     metadata.discovered_sensors = this.capture.discovered.slice(0, 32);
     const prefix = JSON.stringify(metadata);
-    return '{"packet":' + prefix.slice(0, -1) + ',"sensors":' + item.sensorsJson + '}}';
+    return '{"packet":' + prefix.slice(0, -1) + SENSOR_FIELD;
   }
 
   private async drain(): Promise<void> {
     this.busy = true;
+    const burstStarted = bootMs();
     try {
       while (this.windows.length > 0 && (this.state === 'Running' || this.state === 'Finishing')) {
         const ref = this.windows[0];
@@ -969,7 +1166,7 @@ export class ContinuousSync {
         }
         if (!wifi) {
           this.error = 'Standalone Wi-Fi unavailable';
-          this.nextTry = bootMs() + RETRY_MS;
+          this.deferUpload();
           return;
         }
         if (this.state !== 'Running' && this.state !== 'Finishing') {
@@ -981,8 +1178,13 @@ export class ContinuousSync {
         }
         this.sent++;
         const transitionCount = this.transitionCount;
-        const body = this.makeBody(item);
-        const result = await postBoundPacket(body);
+        const prefix = this.makePrefix(item);
+        if (this.queuedSensorBytes === undefined) {
+          this.queuedSensorBytes = utf8Bytes(item.sensorsJson);
+        }
+        const bodyBytes = utf8Bytes(prefix) + this.queuedSensorBytes + 2;
+        const body = prefix + item.sensorsJson + '}}';
+        const result = await postBoundPacket(body, bodyBytes);
         if (this.state !== 'Running' && this.state !== 'Finishing') {
           return;
         }
@@ -996,13 +1198,14 @@ export class ContinuousSync {
           this.failed++;
           this.consecutiveFailures++;
           this.note(this.error + '; seq ' + item.seq);
-          this.nextTry = bootMs() + RETRY_MS;
+          this.deferUpload();
           return;
         }
         this.lastAck = ack;
         this.acknowledged++;
         this.lastSuccess = Date.now();
         this.consecutiveFailures = 0;
+        this.retryStreak = 0;
         this.error = '';
         const pendingTransitions = Math.min(this.transitions.length, this.transitionCount - transitionCount);
         this.transitions.splice(0, this.transitions.length - pendingTransitions);
@@ -1017,10 +1220,17 @@ export class ContinuousSync {
           this.windowUploadMs = bootMs() - this.windowUploadStart;
         }
         this.queue.shift();
+        this.queuedSensorBytes = undefined;
         this.accepted++;
-        this.transferredBytes += utf8Bytes(body);
+        this.transferredBytes += bodyBytes;
         await this.publishProgress(false);
+        if (this.windows.length > 0 && bootMs() - burstStarted >= UPLOAD_BURST_MS) {
+          this.nextTry = bootMs() + TICK_MS;
+          return;
+        }
       }
+      const interval = this.session.uploadMs ?? 30000;
+      this.nextBatch = this.startBoot + (Math.floor((bootMs() - this.startBoot) / interval) + 1) * interval;
       if (this.state === 'Finishing') {
         await this.stopTask();
       }
@@ -1028,7 +1238,7 @@ export class ContinuousSync {
       this.error = 'Transmission error ' + (e as BusinessError).code;
       this.failed++;
       this.note(this.error);
-      this.nextTry = bootMs() + RETRY_MS;
+      this.deferUpload();
     } finally {
       this.busy = false;
     }
@@ -1039,7 +1249,8 @@ export class ContinuousSync {
       return;
     }
     const immediate = reason === 'server_stop' || reason === 'ability_destroyed' ||
-      reason === 'background_cancelled' || reason === 'foreground_only_interrupted';
+      reason === 'background_cancelled' || reason === 'foreground_only_interrupted' ||
+      reason === 'background_registration_lost';
     // Destruction interrupts the process but leaves an active run eligible for recovery.
     if (reason !== 'ability_destroyed') {
       this.session.reason = reason;

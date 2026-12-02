@@ -9,6 +9,9 @@ export class SensorWindow {
   min_sample_period_ns: number | null = null;
   requested_hz: number | null = null;
   actual_hz: number | null = null;
+  stored_hz: number | null = null;
+  callback_count: number = 0;
+  dropped_count: number = 0;
   resolution: number | null = null;
   range: number | null = null;
   error: string = '';
@@ -66,6 +69,9 @@ function metadata(source: SensorWindow): SensorWindow {
   copy.min_sample_period_ns = source.min_sample_period_ns;
   copy.requested_hz = source.requested_hz;
   copy.actual_hz = source.actual_hz;
+  copy.stored_hz = source.stored_hz;
+  copy.callback_count = source.callback_count;
+  copy.dropped_count = source.dropped_count;
   copy.resolution = source.resolution;
   copy.range = source.range;
   copy.error = source.error;
@@ -92,18 +98,35 @@ export function splitWindow(window: CollectionWindow): Chunk[] {
   const baseline = utf8Bytes(JSON.stringify(part.sensors)) + 128;
   let size = baseline;
   for (let i = 0; i < window.streams.length; i++) {
-    for (const sample of window.streams[i].samples) {
-      const bytes = utf8Bytes(JSON.stringify(sample)) + 1;
-      if (size + bytes > SENSOR_BUDGET && part.samples > 0) {
-        parts.push(part);
-        part = emptyChunk(window);
-        size = baseline;
+    const rows = window.streams[i].samples;
+    // Serialize small groups for exact accounting in one native JSON call.
+    // Only groups crossing a packet boundary need individual row accounting.
+    for (let offset = 0; offset < rows.length; offset += 32) {
+      const block = rows.slice(offset, offset + 32);
+      const blockBytes = utf8Bytes(JSON.stringify(block)) - 1;
+      if (size + blockBytes <= SENSOR_BUDGET) {
+        const stream = part.sensors.streams[i];
+        for (const sample of block) {
+          stream.samples.push(sample);
+        }
+        stream.chunk_sample_count += block.length;
+        part.samples += block.length;
+        size += blockBytes;
+        continue;
       }
-      const stream = part.sensors.streams[i];
-      stream.samples.push(sample);
-      stream.chunk_sample_count++;
-      part.samples++;
-      size += bytes;
+      for (const sample of block) {
+        const bytes = utf8Bytes(JSON.stringify(sample)) + 1;
+        if (size + bytes > SENSOR_BUDGET && part.samples > 0) {
+          parts.push(part);
+          part = emptyChunk(window);
+          size = baseline;
+        }
+        const stream = part.sensors.streams[i];
+        stream.samples.push(sample);
+        stream.chunk_sample_count++;
+        part.samples++;
+        size += bytes;
+      }
     }
   }
   parts.push(part);
